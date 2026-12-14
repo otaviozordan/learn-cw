@@ -127,8 +127,9 @@ bounce and ignored. A sign holds up to 10 elements, enough for SOS (9).
 
 ## Install
 
-Download `LearnCW.app` from the
-[latest release](https://github.com/otaviozordan/learn-cw/releases/latest).
+Download [`LearnCW.app`](LearnCW.app) from this repository, or `LearnCW.zip`
+from the [latest release](https://github.com/otaviozordan/learn-cw/releases/latest)
+and unzip it (GitHub does not accept `.app` files as release attachments).
 
 1. Use an F4HWN Fusion firmware with the app API (v7.0.0 or later) on a
    UV-K1 or UV-K5 V3.
