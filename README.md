@@ -11,6 +11,32 @@ as a contact, like a straight key.
 **User guide (PDF):** [LearnCW-User-Guide.pdf](LearnCW-User-Guide.pdf), every
 screen explained, with a learning path and troubleshooting.
 
+## On the radio
+
+<img src="docs/demo.gif" alt="Learn CW running on the radio" width="260" align="right">
+
+The animation shows Learn CW running on a real radio with F4HWN v7.0.0. It goes
+through each screen in turn:
+
+1. **HOME**, then **TABLE**. The highlighted A plays when the PTT is pressed, and
+   the green LED lights with the beep.
+2. **TREE**: keying A lights the path E → A.
+3. **TRAIN**: "A A" is decoded.
+4. **QUIZ**: a wrong answer for Y brings up `WRONG! ANSWER:` with the right
+   pattern, then W gets `CORRECT!` (1 of 2).
+
+[Watch the video with sound](docs/learncw-demo.mp4) (28 s, MP4). The sound you
+hear is the app's local beep only: 650 Hz while keying, 300 Hz for a wrong
+answer and 1000 Hz for a right one.
+
+<br clear="right">
+
+![HOME, TABLE, TREE, TRAIN and QUIZ on the radio](docs/on-the-radio.jpg)
+
+The sharp screenshots in the rest of this page were made with the firmware's
+screenshot tool (`app_screenshot.py`), which runs the app with the radio's own fonts and
+drawing code.
+
 ![Home screen](docs/home.png)
 
 ## Screens
@@ -168,6 +194,17 @@ if the code is over 4 KiB.
 
 Built with xPack GNU Arm Embedded GCC 14.2.1, `-Os`. Another compiler version
 may change the code size: there are only 4 bytes left.
+
+## Tested
+
+Tested on the author's Quansheng radio with F4HWN v7.0.0. The
+[video](docs/learncw-demo.mp4) shows the test:
+
+- the five screens and the keys `1` / `3`;
+- the TABLE playback, with the LED lit during the beep;
+- the TREE path lighting up;
+- TRAIN decoding the PTT keying;
+- the QUIZ right/wrong feedback, with its tones.
 
 ## Limits
 
