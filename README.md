@@ -8,6 +8,9 @@ made the same way as the official CW Trainer (BK4829 tone generator on the
 receive audio path). The app calls no TX or PA service, and the PTT is read only
 as a contact, like a straight key.
 
+**User guide (PDF):** [LearnCW-User-Guide.pdf](LearnCW-User-Guide.pdf), every
+screen explained, with a learning path and troubleshooting.
+
 ![Home screen](docs/home.png)
 
 ## Screens
