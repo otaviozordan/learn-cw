@@ -156,7 +156,11 @@ bounce and ignored. A sign holds up to 10 elements, enough for SOS (9).
 
 ## Install
 
-Download [`LearnCW.app`](LearnCW.app) from this repository, or `LearnCW.zip`
+**From the UV Studio catalog (easiest):** Learn CW is listed in the
+**Community** tab of the [UV Studio](https://armel.github.io/uvstudio/) Apps
+view, in the Tools category. Pick it there and install it in a free slot.
+
+**By hand:** download [`LearnCW.app`](LearnCW.app) from this repository, or `LearnCW.zip`
 from the [latest release](https://github.com/otaviozordan/learn-cw/releases/latest)
 and unzip it (GitHub does not accept `.app` files as release attachments).
 
