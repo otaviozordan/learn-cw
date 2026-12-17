@@ -9,10 +9,16 @@
  *   TREE  : the letter tree (dot left, dash right). The path lights up as
  *           you key; holding the PTT shows the branch the press will take.
  *   TRAIN : the PTT is a straight key, signs are decoded into text.
- *   QUIZ  : key the letter or number shown.
+ *   QUIZ  : key the letter or number shown. The signs come in the order of the
+ *           tree, E and T first: once the newest sign is known (answered
+ *           right until its weight is 0), the next one is shown and added. Each sign has a weight
+ *           that a miss raises and a right answer halves, and the next sign
+ *           is drawn by weight, so the misses come back more often. The
+ *           signs make 10 levels (LVL); 8 completes the level or adds the
+ *           next one (after the last, back to level 1). The level is saved.
  *   * shows the help of the screen, EXIT goes back to HOME, 0 clears the text
- *   (TREE, TRAIN) or shows the answer (QUIZ), UP/DOWN set the speed, SIDE1 sends
- *   a dot and SIDE2 a dash, HH (8 dots) deletes a character.
+ *   (TREE, TRAIN) or shows the answer (QUIZ), UP/DOWN set the speed, HH (8 dots)
+ *   deletes a character.
  *
  * RECEIVE ONLY. This app never transmits: it calls no TX service, the PTT is
  * read as a plain input (PB10, read only) and the beep is the resident local
@@ -26,7 +32,9 @@
 #define PTT_DOWN() (!((*(volatile const uint32_t *)0x50000410u) & (1u << 10)))
 
 #define N_SYM    63
-#define N_ALNUM  36       /* A-Z, 0-9: the quiz pool */
+#define N_ALNUM  36       /* A-Z, 0-9: the quiz signs */
+#define MASTER   5        /* right in a row: a sign known well, asked less */
+#define N_QSYM   63       /* the quiz signs follow, in learning order */
 #define SYM_SIZE 6
 #define HH_CODE  0x100u
 #define MAX_EL   10
@@ -40,7 +48,7 @@
 #define T_BAD  TONE(300u)
 
 enum { SC_HOME, SC_TABLE, SC_TREE, SC_TRAIN, SC_QUIZ, N_SCREENS };
-enum { Q_NONE, Q_OK, Q_BAD, Q_SHOWN };
+enum { Q_NONE, Q_OK, Q_BAD, Q_SHOWN, Q_NEW };
 
 typedef struct {
     char     l[4];    /* label, NUL padded */
@@ -48,16 +56,18 @@ typedef struct {
 } sym_t;
 
 typedef struct {
-    uint8_t first;    /* first sign, or text page when cols == 0 */
+    uint8_t first;    /* first sign */
     uint8_t count;
-    uint8_t cols;     /* 0 = text page */
+    uint8_t cols;
 } page_t;
 
 static const page_t PAGES[] = {
     { 0, 18, 3}, {18, 18, 3}, {36, 18, 3}, {54, 9, 2},
-    { 0,  0, 0}, { 1,  0, 0}, { 2,  0, 0}, { 3, 0, 0},
 };
 #define N_PAGES (sizeof(PAGES) / sizeof(PAGES[0]))
+
+/* QUIZ levels: the number of signs at the end of each (learning order) */
+static const uint8_t LVL[10] = {2, 4, 6, 10, 14, 18, 22, 26, 31, 36};
 
 /* Morse tree: node n is the letter whose code is n (E = 2, T = 3, ...) */
 static const char TREE[32] = "  ETIANMSURWDKGOHVF L PJBXCYZQ  ";
@@ -66,13 +76,19 @@ static const app_api_t *gA;
 /* A local copy in each function stays in a register across the API calls,
  * instead of reloading the global before every call: smaller code. */
 #define USE_A const app_api_t *const A = gA
-static struct { uint8_t magic, wpm; } cfg;
+/* only magic and wpm are saved; pool (the quiz signs) starts anew each run */
+static struct { uint8_t magic, wpm, pool; } cfg;
+#define CFG_SAVED 2
 static uint8_t  screen, hpage, page, sel, qres, hits, tries, tlen, barLen, target;
+/* QUIZ, a byte a sign in learning order: bits 0-2 the need, raised by a
+ * miss and halved by a right answer; bits 3-7 the right answers in a row
+ * this run (MASTER of them: known well, asked less). */
+static uint8_t  qs[N_ALNUM];
 static bool     help, down, spaced, dirty, playPending;
 static uint16_t code, lastCode, preview;
 static uint32_t t0, tUp;
 static sym_t    last;          /* last decoded sign */
-static char     text[37];
+static char     text[36];
 static char     sb[STR_REC];   /* one asset string */
 
 /* ---------------------------------------------------------------- helpers */
@@ -82,6 +98,18 @@ static uint32_t unitMs(void) { return udiv(1200u, cfg.wpm); }
 
 static void getSym(uint8_t i, sym_t *s) { gA->asset_read(i * SYM_SIZE, s, SYM_SIZE); }
 
+/* The sign the QUIZ asks for */
+static void qSym(sym_t *s) { getSym(N_QSYM + target, s); }
+
+/* The QUIZ level, from 0: the first that is not complete yet, or the last */
+static uint8_t level(void)
+{
+    uint8_t l = 0;
+    while (LVL[l] < cfg.pool)
+        l++;
+    return l;
+}
+
 static const char *S(uint8_t id)
 {
     USE_A;
@@ -89,14 +117,15 @@ static const char *S(uint8_t id)
     return sb;
 }
 
-static uint8_t findSym(uint16_t c, sym_t *s)
+/* Reads the sign whose code is c into s; false if there is none. */
+static bool findSym(uint16_t c, sym_t *s)
 {
     for (uint8_t i = 0; i < N_SYM; i++) {
         getSym(i, s);
         if (s->c == c)
-            return i;
+            return true;
     }
-    return 0xFF;
+    return false;
 }
 
 static uint8_t len(const char *s)
@@ -107,20 +136,12 @@ static uint8_t len(const char *s)
     return n;
 }
 
+/* The resident decimal formatter (API level 3), NUL-terminated here */
 static char *u8s(char *p, uint8_t v)
 {
-    char d[3];
-    uint8_t n = 0;
-    do {
-        uint8_t q = 0;
-        while (v >= 10) { v -= 10; q++; }
-        d[n++] = (char)('0' + v);
-        v = q;
-    } while (v);
-    while (n)
-        *p++ = d[--n];
-    *p = 0;
-    return p;
+    char *e = gA->append_u32(p, v);
+    *e = 0;
+    return e;
 }
 
 static uint8_t nEl(uint16_t c)
@@ -148,30 +169,29 @@ static void playEl(uint32_t ms, uint16_t word)
     tone(false, 0);
 }
 
+/* One element at u ms a unit, then the one-unit space after it */
+static void sendEl(bool dash, uint32_t u)
+{
+    playEl(dash ? 3u * u : u, T_KEY);
+    gA->delay_ms(u);
+}
+
 static void playCode(uint16_t c)
 {
-    USE_A;
     const uint32_t u = unitMs();
-    for (int8_t i = nEl(c) - 1; i >= 0; i--) {
-        playEl(((c >> i) & 1u) ? 3u * u : u, T_KEY);
-        A->delay_ms(u);
-    }
+    for (int8_t i = nEl(c) - 1; i >= 0; i--)
+        sendEl((c >> i) & 1u, u);
 }
 
 /* ---------------------------------------------------------------- drawing */
 
-static void fill(uint8_t x, uint8_t y, uint8_t w, uint8_t h, bool inv)
+/* Inverts a box; columns past the right edge (a long code) are left out. */
+static void fill(uint8_t x, uint8_t y, uint8_t w, uint8_t h)
 {
     USE_A;
-    for (uint8_t i = 0; i < w; i++)
-        for (uint8_t j = 0; j < h; j++) {
-            const uint8_t xx = x + i, yy = y + j;
-            if (xx < 128 && yy < 56) {
-                uint8_t *b = &A->fb[yy >> 3][xx];
-                const uint8_t m = (uint8_t)(1u << (yy & 7));
-                *b = inv ? (uint8_t)(*b ^ m) : (uint8_t)(*b | m);
-            }
-        }
+    for (uint8_t i = x; i < x + w && i < 128; i++)
+        for (uint8_t j = y; j < y + h; j++)
+            A->fb[j >> 3][i] ^= (uint8_t)(1u << (j & 7));
 }
 
 /* small: dot 2, dash 5, gap 1, 3 px high. big: dot 3, dash 9, gap 2, 4 px. */
@@ -179,7 +199,7 @@ static void drawCode(uint16_t c, uint8_t x, uint8_t y, bool big)
 {
     for (int8_t i = nEl(c) - 1; i >= 0; i--) {
         const uint8_t w = ((c >> i) & 1u) ? (big ? 9 : 5) : (big ? 3 : 2);
-        fill(x, y, w, big ? 4 : 3, false);
+        fill(x, y, w, big ? 4 : 3);
         x += w + 1 + big;
     }
 }
@@ -232,6 +252,8 @@ static void drawTree(void)
     const uint8_t hlv = nEl(hl);
 
     for (uint8_t n = 2; n < 32; n++) {
+        if (TREE[n] == ' ')
+            continue;                   /* no letter there: no branch either */
         const uint8_t lvl = nEl(n);
         const uint8_t x   = nodeX(n, lvl);
         const uint8_t top = lvl < 4 ? (lvl - 1u) * 16u : 48u;
@@ -247,15 +269,14 @@ static void drawTree(void)
         if (lvl < 4) {
             A->print_bold(s, x - 3, 0, top >> 3);
             if (on)
-                fill(x - 3, top, 8, 8, true);
+                fill(x - 3, top, 8, 8);
         } else {
             A->print_tiny(s, x - 1, top + 1, false, true);
             if (on)
-                fill(x - 2, top, 5, 8, true);
+                fill(x - 2, top, 5, 8);
         }
     }
-    if (last.l[0])
-        A->print_string(last.l, 0, 0, 0, 8);
+    A->print_string(last.l, 0, 0, 0, 8);   /* empty: nothing drawn */
 }
 
 static void render(void)
@@ -266,41 +287,33 @@ static void render(void)
     A->display_clear();
     A->status_clear();
 
+    if (help || screen != SC_TREE) {    /* footer: a rule, then the keys */
+        A->draw_line(A->fb, 0, 48, 127, 48, true);
+        A->print_tiny(S(help ? S_MSG + 5 : S_LEGEND + screen), 0, 50, false, true);
+    }
     if (help) {
         textPage(S_HELP + (screen - SC_TABLE) * 7u);
-        A->draw_line(A->fb, 0, 48, 127, 48, true);
-        A->print_tiny(S(S_MSG + 4), 0, 50, false, true);
         goto out;
     }
 
-    if (screen != SC_TREE) {    /* footer: a rule, then the keys */
-        A->draw_line(A->fb, 0, 48, 127, 48, true);
-        A->print_tiny(S(S_LEGEND + screen), 0, 50, false, true);
-    }
-
+    if (screen <= SC_TABLE)     /* "p/n": the page */
+        frac((screen ? page : hpage) + 1u, screen ? N_PAGES : 2u, 116);
     if (screen == SC_HOME) {
         textPage(S_HOME + hpage * 7u);
-        frac(hpage + 1, 2, 116);
     } else if (screen == SC_TABLE) {
         const page_t *p = &PAGES[page];
         A->print_tiny(S(S_TTITLE + page), 0, 1, true, true);
-        frac(page + 1, N_PAGES, 116);
 
-        if (!p->cols) {
-            for (uint8_t r = 0; r < 6; r++)
-                A->print_normal(S(S_TTEXT + p->first * 6u + r), 0, 0, r);
-        } else {
-            const uint8_t w = p->cols == 3 ? 42 : 64;
-            uint8_t i = 0;
-            for (uint8_t r = 0; i < p->count; r++) {
-                for (uint8_t col = 0, x = 0; col < p->cols && i < p->count; col++, i++, x += w) {
-                    sym_t sy;
-                    getSym(p->first + i, &sy);
-                    A->print_bold(sy.l, x, 0, r);
-                    drawCode(sy.c, x + len(sy.l) * 7 + 3, r * 8 + 2, false);
-                    if (i == sel)
-                        fill(x, r * 8, w - 1, 8, true);
-                }
+        const uint8_t w = p->cols == 3 ? 42 : 64;
+        uint8_t i = 0;
+        for (uint8_t r = 0; i < p->count; r++) {
+            for (uint8_t col = 0, x = 0; col < p->cols && i < p->count; col++, i++, x += w) {
+                sym_t sy;
+                getSym(p->first + i, &sy);
+                A->print_bold(sy.l, x, 0, r);
+                drawCode(sy.c, x + len(sy.l) * 7 + 3, r * 8 + 2, false);
+                if (i == sel)
+                    fill(x, r * 8, w - 1, 8);
             }
         }
     } else {
@@ -316,13 +329,12 @@ static void render(void)
 
         /* press bar; the tick is where a press becomes a dash */
         if (barLen) {
-            fill(8 + BAR_W / 2, 16, 1, 8, false);
-            fill(8, 18, barLen, 4, false);
+            fill(8 + BAR_W / 2, 22, 1, 7);
+            fill(8, 24, barLen, 3);
         }
 
         if (screen == SC_TRAIN) {
-            if (last.l[0])
-                A->print_string(last.l, 0, 30, 0, 8);
+            A->print_string(last.l, 0, 30, 0, 8);
             drawCode(code > 1 ? code : lastCode, 34, 5, true);
             A->draw_line(A->fb, 0, 29, 127, 29, true);
             printN(text, tlen, 4);
@@ -330,16 +342,21 @@ static void render(void)
                 printN(text + 18, tlen - 18, 5);
         } else {
             sym_t t;
-            getSym(target, &t);
-            frac(hits, tries, 60);
+            qSym(&t);
+            u8s(s, level() + 1u);       /* "QUIZ  LEVEL:3" */
+            A->print_tiny(s, 48, 1, true, true);
+            frac(hits, tries, 64);
             A->print_normal(S(S_MSG), 0, 0, 0);
             A->print_string(t.l, 44, 84, 0, 8);
-            fill(40, 0, 48, 16, true);
-            drawCode(code > 1 ? code : (qres == Q_BAD ? lastCode : 1), 4, 28, true);
+            fill(40, 0, 48, 16);
+            /* what you send (or sent wrong) under the sign, the message
+             * under the bar, the right pattern under the message, in line
+             * with yours */
+            drawCode(code > 1 ? code : (qres == Q_BAD ? lastCode : 1), 44, 17, true);
             if (qres != Q_NONE)
                 A->print_bold(S(S_MSG + qres), 0, 127, 4);
             if (qres >= Q_BAD)
-                drawCode(t.c, 4, 44, true);
+                drawCode(t.c, 44, 42, true);
         }
     }
 out:
@@ -361,48 +378,81 @@ static void addText(const char *s)
         }
         text[tlen++] = *s++;
     }
-    text[tlen] = 0;
+}
+
+/* The next sign of the pool, drawn by weight (1 + need), never the same
+ * twice in a row. */
+/* How often sign p is drawn: its need, plus 3, or 1 once known well */
+static uint8_t weight(uint8_t p)
+{
+    return (qs[p] & 7u) + (qs[p] >= MASTER * 8u ? 1u : 3u);
 }
 
 static void newTarget(void)
 {
     USE_A;
-    uint8_t t;
+    uint16_t sum = 0;
+    uint8_t p;
+    for (p = 0; p < cfg.pool; p++)
+        sum += weight(p);
     do {
-        t = (uint8_t)(A->uidivmod(A->rand32(), N_ALNUM) >> 32);
-    } while (t == target);
-    target = t;
+        uint32_t r = (uint32_t)(A->uidivmod(A->rand32(), sum) >> 32);
+        for (p = 0; r >= weight(p); p++)
+            r -= weight(p);
+    } while (p == target);
+    target = p;
+}
+
+/* The next sign of the order joins the pool: it is shown and played first,
+ * then asked often until it is known. */
+static void addSign(void)
+{
+    qs[cfg.pool] = 4;                  /* need 4, no right answer yet */
+    target = cfg.pool++;
+    qres = Q_NEW;
+    playPending = true;
 }
 
 static void finishLetter(void)
 {
     lastCode = code;
+    barLen   = 0;                       /* the result shows without the bar */
 
     if (screen != SC_QUIZ) {
-        sym_t s;
-        if (findSym(code, &s) == 0xFF) {
-            s.l[0] = '*';
-            s.l[1] = 0;
+        if (!findSym(code, &last)) {     /* read straight into last */
+            last.l[0] = '*';
+            last.l[1] = 0;
         }
         if (code == HH_CODE) {
             if (tlen)
-                text[--tlen] = 0;
+                tlen--;
         } else {
-            addText(s.l);
+            addText(last.l);
         }
-        for (uint8_t i = 0; i < 4; i++)   /* no struct copy: there is no memcpy */
-            last.l[i] = s.l[i];
         spaced = false;
     } else {
         sym_t t;
-        getSym(target, &t);
+        qSym(&t);
         tries++;
         if (code == t.c) {
             hits++;
             qres = Q_OK;
             playEl(80, T_OK);
-            newTarget();
+            {
+                uint8_t v = qs[target];
+                v = (uint8_t)((v & 0xF8u) | ((v & 7u) >> 1));  /* need halved */
+                if (v < 0xF8u)
+                    v += 8u;                                    /* one more right */
+                qs[target] = v;
+            }
+            /* a new sign once the last one added is known: its weight,
+             * 4 when it came and 6 or 7 after a miss, halved to 0 */
+            if (cfg.pool < N_ALNUM && !(qs[cfg.pool - 1] & 7u))
+                addSign();
+            else
+                newTarget();
         } else {
+            qs[target] = 6;             /* missed: need 6, no longer known well */
             qres = Q_BAD;
             playEl(250, T_BAD);
             playPending = true;
@@ -411,6 +461,12 @@ static void finishLetter(void)
 
     code  = 1;
     dirty = true;
+}
+
+/* The code with one more element, if there is room */
+static uint16_t ext(bool dash)
+{
+    return nEl(code) < MAX_EL ? (uint16_t)((code << 1) | dash) : code;
 }
 
 static bool keyer(void) { return screen >= SC_TREE; }
@@ -443,6 +499,17 @@ static bool onKey(uint8_t k)
         return true;
     }
 
+    if (screen == SC_QUIZ && k == APP_KEY_8) {
+        /* 8: the rest of this level, or the next one, joins at once;
+         * after the last, back to level 1 (E and T) */
+        if (cfg.pool == N_ALNUM)
+            cfg.pool = 0;               /* level 1 again, shown anew */
+        do
+            addSign();
+        while (cfg.pool != LVL[level()]);
+        return true;
+    }
+
     switch (k) {
     case APP_KEY_EXIT:
         if (screen == SC_HOME)
@@ -464,8 +531,12 @@ static bool onKey(uint8_t k)
         code   = 1;
         barLen = 0;
         qres   = Q_NONE;
-        if (screen == SC_QUIZ)
+        if (screen == SC_QUIZ) {
+            /* the newest sign must be shown known again before the next
+             * one comes (a run starts every weight at 0) */
+            qs[cfg.pool - 1] |= 4;
             newTarget();
+        }
         break;
     case APP_KEY_2: if (sel >= p->cols) sel -= p->cols; break;
     case APP_KEY_8: if (sel + p->cols < p->count) sel += p->cols; break;
@@ -473,29 +544,14 @@ static bool onKey(uint8_t k)
     case APP_KEY_6: if (sel + 1 < p->count) sel++; break;
     case APP_KEY_0:
         if (screen == SC_QUIZ) {
+            qs[target] = 6;             /* asking counts as a miss */
             qres = Q_SHOWN;
             playPending = true;
         } else if (keyer()) {
             tlen = 0;
-            text[0] = 0;
             last.l[0] = 0;
             lastCode = 1;
             spaced = true;
-        }
-        break;
-    case APP_KEY_SIDE1:
-    case APP_KEY_SIDE2:
-        if (keyer() && !down) {
-            const bool dash = (k == APP_KEY_SIDE2);
-            const uint32_t u = unitMs();
-            qres    = Q_NONE;
-            barLen  = dash ? BAR_W * 3 / 4 : BAR_W / 4;
-            preview = 1;
-            render();
-            playEl(dash ? 3u * u : u, T_KEY);
-            if (nEl(code) < MAX_EL)
-                code = (uint16_t)((code << 1) | dash);
-            tUp = A->ticks_ms();
         }
         break;
     default:
@@ -509,16 +565,17 @@ static bool onKey(uint8_t k)
 __attribute__((section(".text.entry"), used))
 void app_main(const app_api_t *api)
 {
-    if (!api || api->abi_major != APP_ABI_MAJOR || api->api_level < 2)
+    if (!api || api->abi_major != APP_ABI_MAJOR || api->api_level < 3)   /* 3: append_u32 */
         return;
     gA = api;
     USE_A;
 
-    A->cfg_load((uint8_t *)&cfg, sizeof(cfg));
+    A->cfg_load((uint8_t *)&cfg, CFG_SAVED);
     if (cfg.magic != CFG_MAGIC || (uint8_t)(cfg.wpm - 5) > 25) {
         cfg.magic = CFG_MAGIC;
         cfg.wpm   = 10;
     }
+    cfg.pool = 2;                        /* E and T: start from zero */
 
     /* Local tone setup, as CW Trainer: PA gain off, alarm route to speaker. */
     A->audio_path(false);
@@ -566,7 +623,7 @@ void app_main(const app_api_t *api)
             if (ptt && !down) {
                 down = true;
                 A->backlight_on();
-                if (!help && screen == SC_TABLE && PAGES[page].cols) {
+                if (!help && screen == SC_TABLE) {
                     sym_t s;
                     getSym(PAGES[page].first + sel, &s);
                     playCode(s.c);
@@ -586,8 +643,8 @@ void app_main(const app_api_t *api)
                 down = false;
                 tone(false, 0);
                 /* under 30 ms is contact bounce, not a dot */
-                if (now - t0 >= 30u && nEl(code) < MAX_EL)
-                    code = (uint16_t)((code << 1) | (now - t0 >= 2u * u));
+                if (now - t0 >= 30u)
+                    code = ext(now - t0 >= 2u * u);
                 tUp   = now;
                 dirty = true;
             }
@@ -595,8 +652,7 @@ void app_main(const app_api_t *api)
             if (down) {
                 const uint32_t b = udiv((now - t0) * (BAR_W / 4), u);
                 barLen  = (uint8_t)(b > BAR_W ? BAR_W : b);
-                preview = nEl(code) < MAX_EL
-                        ? (uint16_t)((code << 1) | (now - t0 >= 2u * u)) : code;
+                preview = ext(now - t0 >= 2u * u);
                 if (now - lastDraw >= 40u)
                     dirty = true;
             } else if (code > 1 && now - tUp >= 3u * u) {
@@ -615,7 +671,7 @@ void app_main(const app_api_t *api)
             if (playPending) {
                 sym_t t;
                 playPending = false;
-                getSym(target, &t);
+                qSym(&t);
                 A->delay_ms(400);
                 playCode(t.c);
             }
@@ -626,7 +682,7 @@ void app_main(const app_api_t *api)
             A->backlight_update();
         }
 
-        A->cfg_save((const uint8_t *)&cfg, sizeof(cfg));   /* free when unchanged */
+        A->cfg_save((const uint8_t *)&cfg, CFG_SAVED);   /* free when unchanged */
         A->delay_ms(5);
     }
 

@@ -1,0 +1,6 @@
+# build outputs (build.sh runs in the firmware tree, but just in case)
+*.elf
+*.bin
+*.map
+# the release zip is made for each release
+*.zip

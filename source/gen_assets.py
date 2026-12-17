@@ -35,35 +35,21 @@ GROUPS = [
         "PTT    key or play", "*      help", "EXIT   back / quit",
         "THE SCREENS",
         "TABLE  all signs", "TREE   letter tree", "TRAIN  key, decode",
-        "QUIZ   send a sign", "0     clear/answer", "SIDE   dot / dash",
+        "QUIZ   send a sign", "0     clear/answer", "HH (8 dots) delete",
     ]),
-    # Table: 8 page titles
-    ("TTITLE", [
-        "LETTERS A-R", "S-Z  NUMBERS", "PUNCTUATION", "PROSIGNS",
-        "Q CODES 1/2", "Q CODES 2/2", "ABBREVIATIONS", "TIMING",
-    ]),
-    # Table text pages, 6 lines each
-    ("TTEXT", [
-        "QRA Station name", "QRK Readability?", "QRM Interference",
-        "QRN Static noise", "QRO More power", "QRP Less power",
-        "QRT Stop sending", "QRZ Who calls me?", "QSB Fading",
-        "QSL Acknowledged", "QSO Contact", "QTH Location",
-        "CQ  General call", "DE  From", "K   Over",
-        "R   Received", "TU  Thank you", "73  Best regards",
-        "Dot      1 unit", "Dash     3 units", "Inside   1 unit",
-        "Letters  3 units", "Words    7 units", "1 unit=1200/WPM ms",
-    ]),
+    # Table: 4 page titles
+    ("TTITLE", ["LETTERS A-R", "S-Z  NUMBERS", "PUNCTUATION", "PROSIGNS"]),
     # Status titles of the practice screens: TREE, TRAIN, QUIZ
-    ("STITLE", ["TREE  .=LEFT  -=RIGHT", "TRAIN", "QUIZ"]),
+    ("STITLE", ["TREE  .=LEFT  -=RIGHT", "TRAIN", "QUIZ  LEVEL:"]),
     # Footer of each screen: HOME, TABLE, TREE, TRAIN, QUIZ (tiny font, 32 chars)
     ("LEGEND", [
         "1/3:SCREEN UP/DN:PAGE EXIT:QUIT",
         "UP/DN:PAGE 2468 PTT:PLAY *:HELP",
         "PTT:KEY 0:CLEAR UP/DN:WPM *:HELP",
         "PTT:KEY 0:CLEAR UP/DN:WPM *:HELP",
-        "0:ANSWER  UP/DN:WPM  *:HELP",
+        "0:ANS 8:LEVEL UP/DN:WPM *:HELP",
     ]),
-    ("MSG", ["SEND:", "CORRECT!", "WRONG! ANSWER:", "ANSWER:", "ANY KEY: BACK"]),
+    ("MSG", ["SEND:", "CORRECT!", "WRONG! ANSWER:", "ANSWER:", "NEW SIGN:", "ANY KEY: BACK"]),
     # Help (* key): a title, then 6 lines, for TABLE, TREE, TRAIN, QUIZ
     ("HELP", [
         "TABLE HELP",
@@ -76,8 +62,8 @@ GROUPS = [
         "PTT is your key", "Tap=dot hold=dash", "Bar tick = dash",
         "Pause: next letter", "Long pause = space", "8 dots deletes",
         "QUIZ HELP",
-        "Key the sign shown", "with PTT or SIDE", "High beep = right",
-        "Low beep = wrong", "0 shows the answer", "UP/DN  speed",
+        "Key the sign shown", "Misses come back", "Known: next sign",
+        "High/low = ok/bad", "0 shows the answer", "8 next level",
     ]),
 ]
 
@@ -98,6 +84,13 @@ def main():
         assert 1 <= len(label) <= 3 and 1 <= len(pattern) <= 10
         out += label.encode("ascii").ljust(4, b"\0")
         out += code_of(pattern).to_bytes(2, "little")
+
+    # The QUIZ signs again, in learning order (records 63 to 98): the tree,
+    # level by level, then the digits. The quiz starts with the first two and
+    # adds one at a time.
+    codes = dict(SIGNS)
+    for ch in "ETIANMSURWDKGOHVFLPJBXCYZQ1234567890":
+        out += ch.encode("ascii").ljust(4, bytes(1)) + code_of(codes[ch]).to_bytes(2, "little")
 
     defs = ["#define STR_OFS %du" % len(out), "#define STR_REC %du" % REC]
     idx = 0
